@@ -1,4 +1,4 @@
-# Qodex by BD7X
+# -> Qodex by BD7X
 
 A small, local, Codex-style coding agent that runs entirely on your own machine
 through [Ollama](https://ollama.com). No API keys, no cloud calls, no cost per
