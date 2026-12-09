@@ -1,0 +1,16 @@
+{
+  "model": "qwen2.5-coder:7b",
+  "ollama_url": "http://localhost:11434/api/chat",
+  "num_ctx": 32768,
+  "keep_alive": "30m",
+  "think": false,
+  "max_steps": 20,
+
+  "workspace": "./agent-workspace",
+
+  "ssh_key": "C:\\Users\\you\\.ssh\\id_ed25519",
+  "mac_user_host": "you@192.168.1.25",
+  "mac_dir": "/Users/you/Desktop/your-project",
+
+  "auto_approve": false
+}

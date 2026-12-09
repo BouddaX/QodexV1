@@ -1,0 +1,21 @@
+# Your real settings — never commit this (it can hold an IP, username, and key path)
+config.json
+
+# Working files the agent creates/edits
+agent-workspace/
+
+# Never commit SSH keys
+*.pem
+id_ed25519*
+id_rsa*
+*.ppk
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+venv/
+
+# OS cruft
+.DS_Store
+Thumbs.db
