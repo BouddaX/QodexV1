@@ -1,7 +1,7 @@
-"""Qodex by BD7X — a local Codex-like agent running on Ollama (Qwen models).
-Windows PC = brain (GPU inference), Mac = worker over SSH.
-No extra packages needed (Python 3.9+). Run: python agent_v2.py
-Type a task. Special commands: /model NAME   /auto on|off   /exit
+"""Qodex V1 (by BD7X) — a local Codex-style agent running on Ollama (Qwen models).
+Windows PC = brain (GPU inference), remote machine (e.g. Mac) = worker over SSH.
+No extra packages needed (Python 3.9+). Run: python qodex.py
+Type a task. Special commands: /model NAME  /auto on|off  /history  /forget  /exit
 """
 import json
 import re
@@ -25,6 +25,8 @@ DEFAULTS = {
     "mac_user_host": "",         # e.g. user@192.168.1.25  — leave blank to disable Mac tools
     "mac_dir": "",               # remote project folder, e.g. /Users/you/Desktop/project
     "auto_approve": False,       # True = never ask before writing/running (not recommended)
+    "memory_enabled": True,      # remember past tasks across runs of this script
+    "memory_max_messages": 60,   # trim stored history to the last N messages (keeps context sane)
 }
 CONFIG_PATH = Path(__file__).with_name("config.json")
 
@@ -54,10 +56,76 @@ MAC_DIR = CFG["mac_dir"]
 MAC_ENABLED = bool(MAC and MAC_DIR)
 
 AUTO_APPROVE = CFG["auto_approve"]   # toggle live with /auto on
+MEMORY_ENABLED = CFG["memory_enabled"]
+MEMORY_MAX_MESSAGES = CFG["memory_max_messages"]
+MEMORY_PATH = Path(__file__).with_name("memory.json")
 # ============================================
 
 WORKSPACE.mkdir(parents=True, exist_ok=True)
 WORKSPACE = WORKSPACE.resolve()
+
+
+# ---------- memory (persists across restarts as short task SUMMARIES, not raw transcripts) ----------
+# Bug fix (v1): earlier versions replayed the full raw message list — including
+# half-formed tool-call messages produced by the text-fallback parser — back
+# into new tasks. The model sometimes picked up that leftover state as if it
+# were still mid-task and kept "finishing" old, unrelated work. Storing a
+# one-line summary per finished task instead avoids feeding it anything it
+# could act on by mistake.
+def load_memory() -> list:
+    """Return saved task-summary entries: [{"task": ..., "summary": ..., "time": ...}, ...]."""
+    if not MEMORY_ENABLED or not MEMORY_PATH.exists():
+        return []
+    try:
+        data = json.loads(MEMORY_PATH.read_text(encoding="utf-8"))
+        return data if isinstance(data, list) else []
+    except (json.JSONDecodeError, OSError):
+        print("[memory] Couldn't read memory.json — starting fresh.")
+        return []
+
+
+def append_memory(task: str, summary: str) -> None:
+    if not MEMORY_ENABLED:
+        return
+    entries = load_memory()
+    entries.append({
+        "time": __import__("datetime").datetime.now().isoformat(timespec="seconds"),
+        "task": task[:500],
+        "summary": summary[:1000],
+    })
+    entries = entries[-MEMORY_MAX_MESSAGES:]
+    try:
+        MEMORY_PATH.write_text(json.dumps(entries, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError as e:
+        print(f"[memory] Couldn't save: {e}")
+
+
+def memory_as_context() -> str:
+    """A short block for the system prompt — past task summaries ONLY, never raw
+    tool calls, so the model can reference past work without being tempted to
+    silently resume or repeat it."""
+    entries = load_memory()
+    if not entries:
+        return ""
+    lines = [f'- "{e["task"]}" -> {e["summary"]}' for e in entries[-10:]]
+    return ("\n\nPast completed tasks in this project (for reference only — do NOT "
+            "act on these again unless the user explicitly asks you to):\n" + "\n".join(lines))
+
+
+def forget_memory() -> None:
+    if MEMORY_PATH.exists():
+        MEMORY_PATH.unlink()
+    print("[memory] Cleared. Next task starts with no prior history.")
+
+
+def show_history() -> None:
+    entries = load_memory()
+    if not entries:
+        print("[memory] Nothing saved yet.")
+        return
+    for e in entries:
+        print(f"  [{e.get('time', '?')}] TASK: {e.get('task', '')}")
+        print(f"      -> {e.get('summary', '')}")
 
 _MAC_LINE = (f"- Remote folder (Mac/Linux over SSH): {MAC_DIR}. "
              "Use mac_list / mac_read to inspect it, mac_run to execute there, "
@@ -65,14 +133,21 @@ _MAC_LINE = (f"- Remote folder (Mac/Linux over SSH): {MAC_DIR}. "
              if MAC_ENABLED else
              "- No remote machine is configured (config.json has no mac_user_host/mac_dir).")
 
-SYSTEM = f"""You are a coding agent like Codex. You work by calling tools.
+
+def build_system_prompt() -> str:
+    return f"""You are a coding agent like Codex. You work by calling tools.
 Rules:
+- Only take actions that directly serve the CURRENT task below. Never invent,
+  continue, or "finish" a different or earlier task on your own initiative.
+- If the current task is unclear, impossible, or something you must refuse,
+  do NOT call any tool. Reply in plain text explaining why, or asking a
+  short clarifying question, and stop there.
 - Look before you change: list_dir, search_code, read_file first.
 - Prefer edit_file for small changes. Use write_file only for new files.
 - After changing code, run it or test it and fix errors.
 - PC workspace: {WORKSPACE}.
 {_MAC_LINE}
-- Be brief. When done, answer with a short summary and no tool call."""
+- Be brief. When done, answer with a short summary and no tool call.{memory_as_context()}"""
 
 
 # ---------- helpers ----------
@@ -281,7 +356,10 @@ def parse_text_tool_calls(content: str):
 
 
 def run_task(task: str):
-    messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": task}]
+    # Fresh system prompt every task: picks up the latest memory_as_context()
+    # and never carries forward raw tool-call messages from earlier tasks.
+    messages = [{"role": "system", "content": build_system_prompt()},
+                {"role": "user", "content": task}]
     for _ in range(MAX_STEPS):
         msg = chat(messages)
         messages.append(msg)
@@ -289,7 +367,9 @@ def run_task(task: str):
         if not calls:
             text_calls = parse_text_tool_calls(msg.get("content", ""))
             if not text_calls:
-                print("\nAGENT:", msg.get("content", ""))
+                final = msg.get("content", "")
+                print("\nAGENT:", final)
+                append_memory(task, final or "(no tool calls; no text reply)")
                 return
             print("\n[note] model printed tool calls as text instead of using real tool calling; parsed them anyway")
             calls = text_calls
@@ -306,12 +386,26 @@ def run_task(task: str):
             print(str(result)[:600])
             messages.append({"role": "tool", "tool_name": name, "content": str(result)})
     print("\nStopped: reached MAX_STEPS.")
+    append_memory(task, "(stopped: reached MAX_STEPS without a final answer)")
 
+
+BANNER = """
+\033[96m   ___  ___  ____  _______  __
+  / _ \\/ _ \\/ __ \\/ __/ _ \\/ /
+ / // / // / /_/ / _// // /__
+/____/____/\\____/___/\\___/____/\033[0m
+"""
 
 if __name__ == "__main__":
+    import os
+    os.system("")  # enables ANSI colors in Windows terminals (Windows Terminal/PowerShell)
+
     remote = MAC if MAC_ENABLED else "none configured"
-    print(f"Qodex by BD7X ready | model={MODEL} | ctx={NUM_CTX} | "
-          f"auto-approve={AUTO_APPROVE} | remote={remote}")
+    mem_note = f"{len(load_memory())} saved tasks" if MEMORY_ENABLED else "off"
+    print(BANNER)
+    print(f"\033[92mQodex V1 by BD7X ready\033[0m | model={MODEL} | ctx={NUM_CTX} | "
+          f"auto-approve={AUTO_APPROVE} | remote={remote} | memory={mem_note}")
+    print("Commands: /model NAME   /auto on|off   /history   /forget   /exit")
     while True:
         t = input("\nTASK > ").strip()
         if not t:
@@ -325,6 +419,12 @@ if __name__ == "__main__":
         if t.startswith("/auto "):
             AUTO_APPROVE = t.endswith("on")
             print("Auto-approve:", AUTO_APPROVE)
+            continue
+        if t == "/history":
+            show_history()
+            continue
+        if t == "/forget":
+            forget_memory()
             continue
         try:
             run_task(t)
